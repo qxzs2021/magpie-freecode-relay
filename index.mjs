@@ -180,7 +180,13 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
         logger.info(`FreeCode 桌面端未运行，自动启动：${exe}`)
         const env = { ...process.env }
         delete env.ELECTRON_RUN_AS_NODE // 否则 Electron 进程会当普通 Node 跑完就退出
-        const spawnFn = options.spawnProcess ?? ((command, args, opts) => spawn(command, args, opts))
+        // 交给 explorer.exe 启动：这样 FreeCode 不挂在 Magpie 插件宿主进程树下，
+        // 不会被插件宿主重启时的 Job Object / 进程树清理连带杀掉（否则杀一次再拉一次就会反复弹窗）。
+        const spawnFn =
+          options.spawnProcess ??
+          (process.platform === "win32"
+            ? (command, _args, opts) => spawn("explorer.exe", [command], { detached: true, stdio: "ignore", windowsHide: true, ...opts })
+            : (command, args, opts) => spawn(command, args, opts))
         const child = spawnFn(exe, [], { detached: true, stdio: "ignore", env, windowsHide: false })
         child.on("error", (e) => logger.warn(`自动启动 FreeCode 失败：${e?.message || e}`))
         child.unref()
