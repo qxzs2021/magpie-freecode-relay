@@ -28,6 +28,7 @@ import {
   checkRelayTcp,
   createRelayConfigReader,
   findFreecodeExe,
+  isFreecodeDesktopRunning,
 } from "./lib/relay-config.mjs"
 import { createFreecodeShim } from "./lib/shim.mjs"
 import { ICON } from "./lib/icon.mjs"
@@ -41,6 +42,7 @@ const DEFAULT_CONTEXT = 1_000_000
 const DEFAULT_OUTPUT = 32_768
 const SIGNIN_TIMEOUT_MS = 180_000
 const AUTOSTART_TIMEOUT_MS = 45_000
+const RUNNING_PROCESS_WAIT_MS = 10_000
 const FALLBACK_MODEL_IDS = ["free", "muse-ember"]
 /** 本进程里创建过的 shim（只用于测试清理） */
 const shims = new Set()
@@ -142,19 +144,34 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
 
   // ===== 自动拉起 FreeCode 桌面端（relay 就跑在它进程里）=====
   let launching = null
+  const checkProcessRunning = options.isFreecodeDesktopRunning ?? (() => isFreecodeDesktopRunning())
   async function relayAlive() {
     const r = await probeRelay()
     return r.ok === true
   }
   function ensureFreecode() {
     // 显式关了选项 / 用自定义配置路径（测试、便携场景）时不自动启动
-    if (!liveFlag("autoStartFreeCode") || process.env.MAGPIE_FREECODE_AUTOSTART === "0" || process.env.FREECODE_OPENCODE_CONFIG) {
+    if (!liveFlag("autoStartFreeCode") || process.env.MAGPIE_FREECODE_AUTOSTART === "0" || (process.env.FREECODE_OPENCODE_CONFIG && !options.spawnProcess)) {
       return Promise.resolve(false)
     }
     if (launching) return launching
     launching = (async () => {
       try {
         if (await relayAlive()) return true
+        // FreeCode 是单实例应用：主进程还在时绝不能再次 spawn，否则会触发 second-instance 把窗口弹出来。
+        if (await checkProcessRunning()) {
+          logger.info("FreeCode 桌面端主进程已在运行，只等待本机 relay 就绪（不重复启动，避免窗口弹出）")
+          const deadline = Date.now() + RUNNING_PROCESS_WAIT_MS
+          while (Date.now() < deadline) {
+            await sleep(500)
+            if (await relayAlive()) {
+              logger.info("已连上运行中 FreeCode 的本机 relay")
+              return true
+            }
+          }
+          logger.warn("FreeCode 桌面端进程在运行，但本机 relay 一直未就绪；本次不拉起窗口，请手动检查 FreeCode 状态")
+          return false
+        }
         const exe = findFreecodeExe()
         if (!exe || !existsSync(exe)) {
           logger.warn(`找不到 FreeCode 桌面端可执行文件：${exe || "(空路径)"}`)
@@ -163,7 +180,8 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
         logger.info(`FreeCode 桌面端未运行，自动启动：${exe}`)
         const env = { ...process.env }
         delete env.ELECTRON_RUN_AS_NODE // 否则 Electron 进程会当普通 Node 跑完就退出
-        const child = spawn(exe, [], { detached: true, stdio: "ignore", env, windowsHide: false })
+        const spawnFn = options.spawnProcess ?? ((command, args, opts) => spawn(command, args, opts))
+        const child = spawnFn(exe, [], { detached: true, stdio: "ignore", env, windowsHide: false })
         child.on("error", (e) => logger.warn(`自动启动 FreeCode 失败：${e?.message || e}`))
         child.unref()
         const deadline = Date.now() + AUTOSTART_TIMEOUT_MS
@@ -207,11 +225,15 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
   async function probeRelay() {
     const cfg = reader.read({ force: true })
     if (!cfg?.ok) return { ok: false, error: cfg?.error || "未找到 FreeCode 本地 relay 配置" }
-    const tcp = await checkRelayTcp(cfg.relayOrigin, 1200)
-    if (!tcp.alive) {
-      return { ok: false, error: `FreeCode 本地 relay 未在监听（${cfg.relayOrigin}：${tcp.error || "未连接"}）` }
+    // TCP 探测超时放宽到 3 秒并复核一次，避免偶发未连上误判成桌面端没开。
+    let lastError = "未连接"
+    for (let i = 0; i < 2; i++) {
+      const tcp = await checkRelayTcp(cfg.relayOrigin, 3000)
+      if (tcp.alive) return { ok: true, config: cfg }
+      lastError = tcp.error || "未连接"
+      if (i === 0) await sleep(200)
     }
-    return { ok: true, config: cfg }
+    return { ok: false, error: `FreeCode 本地 relay 未在监听（${cfg.relayOrigin}：${lastError}）` }
   }
 
   async function waitForRelay(signal) {
@@ -244,7 +266,6 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
     config: async (cfg) => {
       cfg.provider ??= {}
       const base = await shim.start()
-      void ensureFreecode()
       const models = liveModels(reader.read(), contextWindow) ?? fallbackModels(contextWindow)
       const existing = cfg.provider[PROVIDER]
       if (!existing) {
@@ -274,11 +295,11 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
         {
           key: "autoStartFreeCode",
           label: "自动拉起 FreeCode",
-          description: "请求时若发现 FreeCode 桌面端没开（relay 连不上），自动启动它并等它就绪后再发请求。关闭后需要你自己先打开并登录 FreeCode。",
+          description: "请求时若发现 FreeCode 桌面端完全没运行，自动启动它并等 relay 就绪。若主进程已在运行则只等 relay、绝不重复拉起（避免窗口反复弹出）。",
           labels: { en: "Auto-launch FreeCode", zh: "自动拉起 FreeCode" },
           descriptions: {
-            en: "When the FreeCode desktop app is not running (its local relay refuses connections), launch it automatically and wait until it is ready before sending the request.",
-            zh: "请求时若发现 FreeCode 桌面端没开（relay 连不上），自动启动它并等它就绪后再发请求。关闭后需要你自己先打开并登录 FreeCode。",
+            en: "Launch FreeCode automatically only when its desktop process is not running at all, then wait for the local relay. If the main process is already running, never spawn a second instance that brings the window to the front.",
+            zh: "请求时若发现 FreeCode 桌面端完全没运行，自动启动它并等 relay 就绪。若主进程已在运行则只等 relay、绝不重复拉起（避免窗口反复弹出）。",
           },
           default: true,
           placement: "top",

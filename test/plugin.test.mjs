@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { FreecodeRelayPlugin } from '../index.mjs'
 import { RELAY_KEY, jsonResponse, makeConfigDir, okMessage, startMockRelay } from './helpers.mjs'
 
@@ -22,7 +23,7 @@ function fakeInput(options = {}) {
 test('插件钩子：未登录也有模型；loader 指向本地 shim；端到端请求成功', async () => {
   const relay = await startMockRelay((req, res) => jsonResponse(res, 200, okMessage('free', 'pong')))
   process.env.FREECODE_OPENCODE_CONFIG = makeConfigDir(relay.origin)
-  const { input } = fakeInput()
+  const { input, logs } = fakeInput()
   const plugin = await FreecodeRelayPlugin(input, {})
   try {
     const cfg = {}
@@ -114,6 +115,41 @@ test('旧 freecode-bridge 配置残留：npm/api/name/models 全部被纠正', a
     await relay.close()
   }
 })
+
+test('防反复弹窗：config 钩子绝不拉起 FreeCode，即使 relay 探测不到也不 spawn', async () => {
+  const saved = process.env.FREECODE_OPENCODE_CONFIG
+  delete process.env.FREECODE_OPENCODE_CONFIG
+  let spawns = 0
+  let processChecks = 0
+  const { input, logs } = fakeInput()
+  const plugin = await FreecodeRelayPlugin(input, {
+    isFreecodeDesktopRunning: async () => {
+      processChecks++
+      return true
+    },
+    spawnProcess: () => {
+      spawns++
+      return new EventEmitter()
+    },
+  })
+  try {
+    await plugin.config({})
+    await plugin.config({})
+    await plugin.provider.models({ models: {} })
+    await new Promise((r) => setTimeout(r, 100))
+    assert.equal(spawns, 0)
+    assert.equal(processChecks, 0)
+    assert.equal(logsHasAutoStart(logs), false)
+  } finally {
+    await FreecodeRelayPlugin.stop()
+    if (saved === undefined) delete process.env.FREECODE_OPENCODE_CONFIG
+    else process.env.FREECODE_OPENCODE_CONFIG = saved
+  }
+})
+
+function logsHasAutoStart(logs) {
+  return logs.some((l) => String(l.message || '').includes('自动启动 FreeCode'))
+}
 
 test('配置缺失时 config 钩子仍给出兜底模型（free / muse-ember）', async () => {
   process.env.FREECODE_OPENCODE_CONFIG = 'C:\\nonexistent-magpie-freecode\\opencode.json'
