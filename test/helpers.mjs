@@ -21,8 +21,15 @@ export async function startMockRelay(handler) {
     }
     const entry = { method: req.method, url: req.url, headers: req.headers, body, raw, at: Date.now() }
     if (req.url === '/account-turn') {
-      // 与真实 relay 一致：校验 turn 为 v4 UUID、action 为 renew/release，合法则 204。
+      // 与真实 relay 一致：/account-turn 也要过本地鉴权（x-api-key 或 Authorization: Bearer），
+      // 且 turn 为 v4 UUID、action 为 renew/release，全部合法才 204；否则 401/400。
       turns.push(entry)
+      const authOk = req.headers['x-api-key'] === RELAY_KEY || req.headers.authorization === `Bearer ${RELAY_KEY}`
+      if (!authOk) {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'Unauthorized' } }))
+        return
+      }
       const ok = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(body?.turn || '') && ['renew', 'release'].includes(body?.action)
       res.writeHead(ok ? 204 : 400)
       res.end()

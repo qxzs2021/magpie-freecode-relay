@@ -16,6 +16,12 @@ import {
   waitFor,
 } from './helpers.mjs'
 
+const FAKE_NATIVE_SESSIONS = [
+  { sessionId: 'ses_freecode_chat_' + 'a'.repeat(32), createdAt: '1798700001000' },
+  { sessionId: 'ses_freecode_chat_' + 'b'.repeat(32), createdAt: '1798700002000' },
+  { sessionId: 'ses_freecode_chat_' + 'c'.repeat(32), createdAt: '1798700003000' },
+]
+
 function makeShim(relay, opts = {}) {
   const file = makeConfigDir(relay.origin, opts.config || {})
   process.env.FREECODE_OPENCODE_CONFIG = file
@@ -28,6 +34,11 @@ function makeShim(relay, opts = {}) {
     maxTransientAttempts: opts.maxTransientAttempts ?? 3,
     maxConcurrent: opts.maxConcurrent ?? 1,
     renewMs: opts.renewMs,
+    maxRateLimitRetries: opts.maxRateLimitRetries,
+    maxRateLimitWaitMs: opts.maxRateLimitWaitMs,
+    rateLimitBufferMs: opts.rateLimitBufferMs,
+    getNativeSessions: async () => opts.nativeSessions ?? FAKE_NATIVE_SESSIONS,
+    sessionPoolTtlMs: 0,
   })
 }
 
@@ -457,7 +468,7 @@ test('客户端断开：中止上游请求并释放槽位', async () => {
   }
 })
 
-test('引擎对齐：主请求头齐全，同一会话 ID/created-at 稳定，turn/engine-prompt 每次更新', async () => {
+test('引擎对齐：主请求头齐全，使用官方已登记会话 ID，同一会话 ID/created-at 稳定，turn 每次更新', async () => {
   const relay = await startMockRelay((req, res) => jsonResponse(res, 200, okMessage('free', 'ok')))
   const shim = makeShim(relay)
   await shim.start()
@@ -468,9 +479,11 @@ test('引擎对齐：主请求头齐全，同一会话 ID/created-at 稳定，tu
     const r = relay.requests[0]
     const sid = r.headers['x-freecode-conversation']
     assert.match(sid, /^ses_freecode_chat_[0-9a-f]{32}$/)
+    assert.equal(sid, FAKE_NATIVE_SESSIONS[0].sessionId)
+    assert.equal(r.headers['x-freecode-conversation-created-at'], FAKE_NATIVE_SESSIONS[0].createdAt)
     assert.equal(r.headers['x-freecode-engine-session'], sid)
     assert.match(r.headers['x-freecode-conversation-created-at'], /^\d{13}$/)
-    assert.match(r.headers['x-freecode-engine-prompt'], /^\d{13}:msg_[0-9a-f]{32}$/)
+    assert.equal(r.headers['x-freecode-engine-prompt'], undefined)
     assert.match(r.headers['x-freecode-account-turn'], UUID_V4)
     assert.equal(r.headers['x-freecode-utility-model-request'], undefined)
     assert.equal(r.headers['x-freecode-subagent'], undefined)
@@ -494,7 +507,7 @@ test('引擎对齐：主请求头齐全，同一会话 ID/created-at 稳定，tu
     assert.equal(r2.headers['x-freecode-conversation'], sid)
     assert.equal(r2.headers['x-freecode-conversation-created-at'], r.headers['x-freecode-conversation-created-at'])
     assert.notEqual(r2.headers['x-freecode-account-turn'], r.headers['x-freecode-account-turn'])
-    assert.notEqual(r2.headers['x-freecode-engine-prompt'], r.headers['x-freecode-engine-prompt'])
+    assert.equal(r2.headers['x-freecode-engine-prompt'], undefined)
   } finally {
     await shim.close()
     await relay.close()
@@ -529,7 +542,7 @@ test('引擎对齐：标题生成走 utility 通道（只带 utility 头，不�
   }
 })
 
-test('云端把会话记坏（403 invalid_request_error）：换新会话 ID 重试一次并成功', async () => {
+test('云端把会话记坏（403）：换新会话 ID、剥掉旧 thinking 签名重试一次，且后续同一会话都保持剥签名', async () => {
   let firstConv = null
   const relay = await startMockRelay((req, res) => {
     const conv = req.headers['x-freecode-conversation']
@@ -540,22 +553,60 @@ test('云端把会话记坏（403 invalid_request_error）：换新会话 ID 重
         error: { type: 'invalid_request_error', message: 'Free Code hit an unexpected error. Try again in a moment. [invalid_request_error]' },
       })
     }
+    // 模拟真实云端：带着绑定旧会话的签名 thinking 发到新会话 → 也是 403
+    const hasThinking = req.body.messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'))
+    if (hasThinking) {
+      return jsonResponse(res, 403, {
+        type: 'error',
+        error: { type: 'invalid_request_error', message: 'Free Code hit an unexpected error. Try again in a moment. [invalid_request_error]' },
+      })
+    }
     return jsonResponse(res, 200, okMessage('free', 'rotated ok'))
   })
   const shim = makeShim(relay)
   await shim.start()
   try {
-    const res = await callMessages(shim, { model: 'free', max_tokens: 64, stream: false, messages: [{ role: 'user', content: '坏会话' }] })
+    const history = [
+      { role: 'user', content: '坏会话' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '想想', signature: 'sig-bound-to-old-conv' },
+          { type: 'redacted_thinking', data: 'opaque-old-data' },
+          { type: 'text', text: '先看看' },
+        ],
+      },
+      { role: 'user', content: '继续' },
+    ]
+    const res = await callMessages(shim, { model: 'free', max_tokens: 64, stream: false, messages: history })
     assert.equal(res.status, 200)
     assert.equal((await res.json()).content[0].text, 'rotated ok')
     assert.equal(relay.requests.length, 2)
     const a = relay.requests[0]
     const b = relay.requests[1]
     assert.match(a.headers['x-freecode-conversation'], /^ses_freecode_chat_[0-9a-f]{32}$/)
+    assert.equal(a.headers['x-freecode-engine-session'], a.headers['x-freecode-conversation'])
+    assert.ok(a.body.messages[1].content.some((x) => x.type === 'thinking' || x.type === 'redacted_thinking'), '首次请求按原样带签名 thinking')
     assert.match(b.headers['x-freecode-conversation'], /^ses_freecode_chat_[0-9a-f]{32}$/)
     assert.notEqual(b.headers['x-freecode-conversation'], a.headers['x-freecode-conversation'])
     assert.equal(b.headers['x-freecode-engine-session'], b.headers['x-freecode-conversation'])
+    assert.equal(b.headers['x-freecode-conversation'], FAKE_NATIVE_SESSIONS[1].sessionId)
     assert.notEqual(b.headers['x-freecode-account-turn'], a.headers['x-freecode-account-turn'])
+    const bBlocks = b.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+    assert.equal(bBlocks.some((x) => x.type === 'thinking' || x.type === 'redacted_thinking'), false, '换新会话后不携带任何旧签名')
+    assert.equal(bBlocks.some((x) => x.type === 'text' && x.text === '想想'), false)
+    assert.ok(bBlocks.some((x) => x.type === 'text' && x.text === '先看看'))
+
+    // 后续同一逻辑会话，客户端仍回放旧的带签名历史 → 直接用新会话 ID + 剥签名，不再触发 403
+    const res2 = await callMessages(shim, { model: 'free', max_tokens: 64, stream: false, messages: history })
+    assert.equal(res2.status, 200)
+    await res2.json()
+    assert.equal(relay.requests.length, 3)
+    const c = relay.requests[2]
+    assert.equal(c.headers['x-freecode-conversation'], b.headers['x-freecode-conversation'])
+    assert.equal(c.headers['x-freecode-conversation-created-at'], b.headers['x-freecode-conversation-created-at'])
+    const cBlocks = c.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+    assert.equal(cBlocks.some((x) => x.type === 'thinking' || x.type === 'redacted_thinking'), false)
     await waitFor(
       () =>
         relay.turns.some((t) => t.body.action === 'release' && t.body.turn === a.headers['x-freecode-account-turn']) &&
@@ -586,7 +637,9 @@ test('账户轮次续期：长回答期间按 renewMs 续期，结束时 release
     const renews = relay.turns.filter((t) => t.body.action === 'renew' && t.body.turn === turn)
     assert.ok(renews.length >= 2, `expected >=2 renews, got ${renews.length}`)
     assert.ok(renews.every((t) => t.method === 'POST' && t.url === '/account-turn'))
+    assert.ok(renews.every((t) => t.headers['x-api-key'] === RELAY_KEY), 'renew 必须带 relay 鉴权头')
     await waitFor(() => relay.turns.some((t) => t.body.action === 'release' && t.body.turn === turn), { label: 'release posted' })
+    assert.ok(relay.turns.every((t) => t.headers['x-api-key'] === RELAY_KEY), 'release 必须带 relay 鉴权头')
   } finally {
     await shim.close()
     await relay.close()
@@ -654,5 +707,97 @@ test('自动拉起：relay 端口失效（ECONNREFUSED）时调 ensureRelay，�
   } finally {
     await shim.close()
     await live.close()
+  }
+})
+
+test('限速 429（rate_limit_error）：流式请求先发 SSE ping 保活，按 retry-after/文案等待后自动重试成功，不换会话', async () => {
+  const relay = await startMockRelay((req, res) => {
+    if (relay.requests.length === 1) {
+      return jsonResponse(
+        res,
+        429,
+        { type: 'error', error: { type: 'rate_limit_error', message: 'You are sending requests faster than Free Code allows. Try again in 0.05 seconds.' } },
+        { 'retry-after': '0.05' },
+      )
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"msg_rl","role":"assistant","content":[]}}\n\n')
+    res.write('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n')
+    res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"限速后成功"}}\n\n')
+    res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+    res.end()
+  })
+  const shim = makeShim(relay, { rateLimitBufferMs: 10, maxRateLimitRetries: 2 })
+  await shim.start()
+  try {
+    const res = await callMessages(shim, { model: 'free', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '工具后第二次请求' }] })
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('x-freecode-relay-wait'), 'rate-limit')
+    const text = await res.text()
+    assert.match(text, /event: ping\ndata: \{"type":"ping"\}/, '等待期间要有 SSE ping 保活')
+    assert.ok(text.indexOf('event: ping') < text.indexOf('event: message_start'))
+    assert.match(text, /限速后成功/)
+    assert.equal(relay.requests.length, 2)
+    const [a, b] = relay.requests
+    assert.equal(b.headers['x-freecode-conversation'], a.headers['x-freecode-conversation'], '限速重试保持同一会话')
+    assert.equal(b.headers['x-freecode-account-turn'] !== a.headers['x-freecode-account-turn'], true, '重试换新 turn')
+    assert.ok(b.at - a.at >= 45, `按 retry-after 等待过（实际间隔 ${b.at - a.at}ms）`)
+    assert.equal(a.body.messages[0].content[0].text, '工具后第二次请求')
+    await waitFor(() => relay.turns.some((t) => t.body.action === 'release' && t.body.turn === a.headers['x-freecode-account-turn']), {
+      label: 'first turn released with auth',
+    })
+    assert.ok(relay.turns.every((t) => t.headers['x-api-key'] === RELAY_KEY), '每次 renew/release 都要带 x-api-key')
+  } finally {
+    await shim.close()
+    await relay.close()
+  }
+})
+
+test('限速 429 重试次数耗尽：等待后仍 429，则原样返回 rate_limit_error 与 retry-after', async () => {
+  const relay = await startMockRelay((req, res) => {
+    jsonResponse(
+      res,
+      429,
+      { type: 'error', error: { type: 'rate_limit_error', message: 'You are sending requests faster than Free Code allows. Try again in 0.01 seconds.' } },
+      { 'retry-after': '0.01' },
+    )
+  })
+  const shim = makeShim(relay, { rateLimitBufferMs: 5, maxRateLimitRetries: 1 })
+  await shim.start()
+  try {
+    const res = await callMessages(shim, { model: 'free', max_tokens: 64, stream: false, messages: [{ role: 'user', content: '一直限速' }] })
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get('retry-after'), '0.01')
+    const body = await res.json()
+    assert.equal(body.error.type, 'rate_limit_error')
+    assert.match(body.error.message, /sending requests faster/)
+    assert.equal(relay.requests.length, 2, '首次 + 1 次重试')
+  } finally {
+    await shim.close()
+    await relay.close()
+  }
+})
+
+test('限速等待超过 maxRateLimitWaitMs：不傻等，立刻返回 429 让客户端决定', async () => {
+  const relay = await startMockRelay((req, res) => {
+    jsonResponse(
+      res,
+      429,
+      { type: 'error', error: { type: 'rate_limit_error', message: 'You are sending requests faster than Free Code allows. Try again in 120 seconds.' } },
+      { 'retry-after': '120' },
+    )
+  })
+  const shim = makeShim(relay, { maxRateLimitRetries: 4, maxRateLimitWaitMs: 90_000 })
+  await shim.start()
+  try {
+    const res = await callMessages(shim, { model: 'free', max_tokens: 64, stream: true, messages: [{ role: 'user', content: '太久' }] })
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get('x-freecode-relay-wait'), null)
+    const body = await res.json()
+    assert.equal(body.error.type, 'rate_limit_error')
+    assert.equal(relay.requests.length, 1)
+  } finally {
+    await shim.close()
+    await relay.close()
   }
 })
