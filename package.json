@@ -1,6 +1,6 @@
 {
   "name": "magpie-freecode-relay",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "description": "Free Code 反代：Magpie provider plugin that relays requests straight to the local FreeCode desktop relay (Anthropic Messages), with auto port/key tracking and auto-launch.",
   "type": "module",
   "main": "./index.mjs",
@@ -43,7 +43,8 @@
     "options": {
       "maxConcurrency": 1,
       "emberAutoFallback": true,
-      "autoStartFreeCode": true
+      "autoStartFreeCode": true,
+      "autoCheckConnection": true
     }
   },
   "author": "qxzs2021",

@@ -31,6 +31,7 @@ import {
   isFreecodeDesktopRunning,
 } from "./lib/relay-config.mjs"
 import { createFreecodeShim } from "./lib/shim.mjs"
+import { AUTO_CHECK_INTERVAL_MS, createConnectionChecker } from "./lib/connection-check.mjs"
 import { ICON } from "./lib/icon.mjs"
 
 const PROVIDER = "freecode"
@@ -46,6 +47,13 @@ const RUNNING_PROCESS_WAIT_MS = 10_000
 const FALLBACK_MODEL_IDS = ["free", "muse-ember"]
 /** 本进程里创建过的 shim（只用于测试清理） */
 const shims = new Set()
+/** 各实例注册的定时器清理函数（FreecodeRelayPlugin.stop 统一清理） */
+const cleanups = new Set()
+const CHECK_CARD_ACTION = {
+  id: "check-connection",
+  label: "检测连接",
+  labels: { zh: "检测连接", en: "Check connection" },
+}
 
 function modelInfo(m, contextFloor = DEFAULT_CONTEXT) {
   const input = Array.isArray(m?.input) && m.input.length > 0
@@ -216,10 +224,50 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
   // shim 用的目录（含全部已知型号，用于 max_tokens 上限与 /models）
   const getCatalog = () => buildModelCatalog(reader.read(), { extraModels: KNOWN_MODELS.map((m) => m.id) })
 
+  // ===== 连接状态检测（纯只读探测，绝不拉起 FreeCode，零 token 消耗）=====
+  const checker =
+    options.connectionChecker ??
+    createConnectionChecker({
+      readConfig: (opts) => reader.read(opts),
+      isDesktopRunning: () => checkProcessRunning(),
+    })
+  const autoCheckIntervalMs = Number(
+    options.autoCheckIntervalMs ?? process.env.MAGPIE_FREECODE_CHECK_INTERVAL_MS ?? AUTO_CHECK_INTERVAL_MS,
+  )
+  let lastAutoOk = null
+  let autoTimer = null
+  async function runAutoCheckTick() {
+    // 开关关掉时后台完全不探测；打开时定时只读检查
+    if (!liveFlag("autoCheckConnection")) return
+    try {
+      const s = await checker.check({ force: true })
+      if (lastAutoOk !== s.ok) {
+        // 首次探测若正常不刷屏；断开后恢复、或首次就断开时写日志
+        if (lastAutoOk !== null || !s.ok) {
+          if (s.ok) logger.info(`[自动连接检测] ${s.message}`)
+          else logger.warn(`[自动连接检测] ${s.message}`)
+        }
+        lastAutoOk = s.ok
+      }
+    } catch (e) {
+      logger.warn(`[自动连接检测] 检测异常：${e?.message || e}`)
+    }
+  }
+  function startAutoCheck() {
+    if (autoTimer || !Number.isFinite(autoCheckIntervalMs) || autoCheckIntervalMs <= 0) return
+    autoTimer = setInterval(() => void runAutoCheckTick(), autoCheckIntervalMs)
+    autoTimer.unref?.()
+    cleanups.add(stopAutoCheck)
+  }
+  function stopAutoCheck() {
+    if (autoTimer) clearInterval(autoTimer)
+    autoTimer = null
+  }
   const shim = createFreecodeShim({
     getRelayConfig,
     getCatalog,
     getEmberAutoFallback: () => liveFlag("emberAutoFallback"),
+    getConnectionStatus: (opts) => checker.check(opts),
     logger,
     maxTransientAttempts: 3,
     maxConcurrent,
@@ -272,6 +320,7 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
     config: async (cfg) => {
       cfg.provider ??= {}
       const base = await shim.start()
+      startAutoCheck()
       const models = liveModels(reader.read(), contextWindow) ?? fallbackModels(contextWindow)
       const existing = cfg.provider[PROVIDER]
       if (!existing) {
@@ -306,6 +355,19 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
           descriptions: {
             en: "Launch FreeCode automatically only when its desktop process is not running at all, then wait for the local relay. If the main process is already running, never spawn a second instance that brings the window to the front.",
             zh: "请求时若发现 FreeCode 桌面端完全没运行，自动启动它并等 relay 就绪。若主进程已在运行则只等 relay、绝不重复拉起（避免窗口反复弹出）。",
+          },
+          default: true,
+          placement: "top",
+        },
+        {
+          key: "autoCheckConnection",
+          label: "自动检测连接",
+          description:
+            "开启后每 30 秒在后台只读检测一次 FreeCode 连接状态（主进程 + 本地 relay HTTP 探测，不消耗 token、绝不拉起窗口），断开/恢复时写日志。关闭后不跑后台定时检测；手动点「检测连接」按钮或 Magpie 的「检查」按钮随时都能测。",
+          labels: { en: "Auto-check connection", zh: "自动检测连接" },
+          descriptions: {
+            en: "Check FreeCode's local relay every 30s in the background (process + HTTP probe; no tokens used, never launches the app window) and log when it disconnects or recovers. When off, no background timer runs; the 'Check connection' button and Magpie's built-in check still work on demand.",
+            zh: "开启后每 30 秒在后台只读检测一次 FreeCode 连接状态（主进程 + 本地 relay HTTP 探测，不消耗 token、绝不拉起窗口），断开/恢复时写日志。关闭后不跑后台定时检测；手动点「检测连接」按钮或 Magpie 的「检查」按钮随时都能测。",
           },
           default: true,
           placement: "top",
@@ -348,12 +410,51 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
           baseURL: `${shim.baseUrl()}/v1`,
         }
       },
+
+      // ④ 卡片连接状态：Magpie 账号页直接显示「已连接/未连接 + 延迟」和「检测连接」按钮。
+      // 注意必须在 usage 内真正发起一次 fetch（checker 会 HTTP 探测本机 relay），
+      // Magpie 内置「检查」按钮是靠插件发出的 fetch 成功返回 HTTP 来判定连通的。
+      async usage(_getAuth, _providerInfo, usageOpts) {
+        const s = await checker.check({ force: usageOpts?.asked === true, signal: usageOpts?.signal })
+        if (!s.ok) {
+          return {
+            plan: "Free Code 反代 · 未连接",
+            error: s.message,
+            user: "本机 FreeCode",
+            actions: [CHECK_CARD_ACTION],
+          }
+        }
+        const hostPort = String(s.relayOrigin || "").replace(/^https?:\/\//, "")
+        return {
+          plan: "Free Code 反代 · 已连接",
+          balance: `${hostPort} · ${s.httpOk ? "HTTP 正常" : "TCP 可达"} · ${s.latencyMs}ms`,
+          user: "本机 FreeCode",
+          actions: [CHECK_CARD_ACTION],
+        }
+      },
+
+      // 卡片按钮点击：手动强制检测一次连接状态并回显结果
+      async action(_getAuth, _providerInfo, opts) {
+        const id = opts?.id
+        if (id !== CHECK_CARD_ACTION.id) throw new Error(`未知的卡片操作：${id}`)
+        const s = await checker.check({ force: true, signal: opts?.signal })
+        if (s.ok) logger.info(`[手动检测连接] ${s.message}`)
+        else logger.warn(`[手动检测连接] ${s.message}`)
+        return {
+          message: String(s.message).slice(0, 300),
+          messages: {
+            zh: String(s.messages?.zh || s.message).slice(0, 300),
+            en: String(s.messages?.en || s.message).slice(0, 300),
+          },
+        }
+      },
     },
 
-    // ④ 账号真实的模型目录
+    // ⑤ 账号真实的模型目录
     provider: {
       id: PROVIDER,
       async models(provider) {
+        startAutoCheck()
         const cfg = reader.read({ force: true })
         const live = liveModels(cfg, contextWindow)
         const catalog = getCatalog()
@@ -365,6 +466,14 @@ export const FreecodeRelayPlugin = async (input = {}, options = {}) => {
 
 // 测试用：只挂在工厂函数上（不能再 export 函数，否则会被 magpie 当插件执行）
 FreecodeRelayPlugin.stop = async () => {
+  for (const disposer of [...cleanups]) {
+    try {
+      disposer()
+    } catch {
+      /* ignore */
+    }
+  }
+  cleanups.clear()
   for (const s of [...shims]) {
     try {
       await s.close()

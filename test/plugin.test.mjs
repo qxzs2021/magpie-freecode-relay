@@ -243,13 +243,14 @@ test('模块导出：只导出工厂函数（默认 + 命名），没有其它�
   assert.equal(pkg.magpie.options.maxConcurrency, 1)
   assert.equal(pkg.magpie.options.emberAutoFallback, true)
   assert.equal(pkg.magpie.options.autoStartFreeCode, true)
+  assert.equal(pkg.magpie.options.autoCheckConnection, true)
 
   // 真正让 magpie 画出开关的是 auth.options（布尔开关），且默认开启
   const plugin = await mod.FreecodeRelayPlugin({ magpie: { option: () => undefined } }, {})
   try {
     const opts = plugin.auth.options
     assert.ok(Array.isArray(opts))
-    assert.deepEqual(opts.map((o) => o.key).sort(), ['autoStartFreeCode', 'emberAutoFallback'])
+    assert.deepEqual(opts.map((o) => o.key).sort(), ['autoCheckConnection', 'autoStartFreeCode', 'emberAutoFallback'])
     for (const o of opts) {
       assert.equal(o.default, true)
       assert.equal(typeof o.label, 'string')
